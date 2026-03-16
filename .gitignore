@@ -1,0 +1,7 @@
+*.md
+.venv
+.cache*
+.claude*
+.idea
+.vscode
+.DS_Store
