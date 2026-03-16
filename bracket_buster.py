@@ -17,6 +17,7 @@ Usage:
 import argparse
 import html
 import random
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -359,6 +360,173 @@ def format_bracket_md(results: BracketResults) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Bracket evaluation
+# ---------------------------------------------------------------------------
+
+# Matches game rows:  | **(seed) name** | vs | (seed) name | 🏆 (seed) name |
+_GAME_ROW_RE = re.compile(
+    r"\|\s*\*{0,2}\((\d+)\)\s*(.+?)\*{0,2}\s*\|"   # team 1 (possibly bolded)
+    r"\s*vs\s*\|"                                     # vs separator
+    r"\s*\*{0,2}\((\d+)\)\s*(.+?)\*{0,2}\s*\|"      # team 2 (possibly bolded)
+    r"\s*(?:🏆|:trophy:)\s*\((\d+)\)\s*(.+?)\s*\|"  # winner
+)
+_CHAOS_RE    = re.compile(r"Chaos factor.*?`([\d.]+)`")
+_CHAMPION_RE = re.compile(r"##\s+(?:🏆|:trophy:).*National Champion\s*\n+###\s+\((\d+)\)\s+(.+)", re.MULTILINE)
+
+
+def _parse_bracket_file(filepath: str) -> dict:
+    """Parse a bracket markdown file into chaos factor, game list, and champion."""
+    with open(filepath, encoding="utf-8") as f:
+        content = f.read()
+
+    chaos = None
+    m = _CHAOS_RE.search(content)
+    if m:
+        chaos = float(m.group(1))
+
+    champion = None
+    m = _CHAMPION_RE.search(content)
+    if m:
+        champion = {"seed": int(m.group(1)), "name": m.group(2).strip()}
+
+    games = []
+    for m in _GAME_ROW_RE.finditer(content):
+        s1, n1, s2, n2, ws, wn = m.groups()
+        games.append({
+            "team1":  {"seed": int(s1), "name": n1.strip()},
+            "team2":  {"seed": int(s2), "name": n2.strip()},
+            "winner": {"seed": int(ws), "name": wn.strip()},
+        })
+
+    return {"chaos": chaos, "games": games, "champion": champion}
+
+
+def _name_matches(name: str, query: str) -> bool:
+    return query.lower() in name.lower()
+
+
+def _bracket_prob(games: list[dict], chaos: float) -> tuple[float, list[dict]]:
+    """
+    Compute the joint probability of every game outcome in a bracket.
+    Returns (log10_probability, annotated_game_list).
+    Uses log-space to avoid floating-point underflow across 63 games.
+    Each annotated game has: team1, team2, winner, loser, prob, is_upset.
+    """
+    import math
+    annotated: list[dict] = []
+    log_total = 0.0
+    for g in games:
+        w = g["winner"]
+        t1, t2 = g["team1"], g["team2"]
+        loser = t2 if w["seed"] == t1["seed"] and w["name"] == t1["name"] else t1
+        prob = win_probability(w["seed"], loser["seed"], chaos)
+        is_upset = w["seed"] > loser["seed"]
+        log_total += math.log10(prob)
+        annotated.append({**g, "loser": loser, "prob": prob, "is_upset": is_upset})
+    return log_total, annotated
+
+
+def evaluate_brackets(team_query: str, file_pattern: str, output_path: str | None = None) -> None:
+    """
+    For all bracket files matching file_pattern, find simulations where
+    team_query won and report the full-bracket probability — the joint
+    probability of every game outcome leading to that championship result.
+    Optionally writes the full report to output_path as well as the console.
+    """
+    import glob as _glob
+
+    _out_file = open(output_path, "w", encoding="utf-8") if output_path else None
+
+    def emit(line: str = "") -> None:
+        print(line)
+        if _out_file:
+            _out_file.write(line + "\n")
+
+    files = sorted(_glob.glob(file_pattern))
+    if not files:
+        print(f"No files found matching: {file_pattern!r}")
+        if _out_file:
+            _out_file.close()
+        sys.exit(1)
+
+    emit(f"\nEvaluating {len(files)} file(s) for winner matching: {team_query!r}\n")
+
+    wins: list[dict] = []
+    total = len(files)
+
+    for filepath in files:
+        parsed = _parse_bracket_file(filepath)
+        chaos = parsed["chaos"]
+        champion = parsed["champion"]
+
+        if chaos is None:
+            emit(f"  WARNING: could not parse chaos factor from {filepath}, skipping")
+            continue
+        if champion is None or not _name_matches(champion["name"], team_query):
+            continue
+
+        bracket_prob, annotated = _bracket_prob(parsed["games"], chaos)
+        upsets = [g for g in annotated if g["is_upset"]]
+
+        wins.append({
+            "file":         filepath,
+            "champion":     champion,
+            "chaos":        chaos,
+            "log_prob":     bracket_prob,   # log10; less negative = more likely
+            "games":        annotated,
+            "upsets":       upsets,
+        })
+
+    # -----------------------------------------------------------------------
+    # Report
+    # -----------------------------------------------------------------------
+    emit(f"  Won in {len(wins)}/{total} simulations ({len(wins)/total*100:.1f}%)\n")
+    if not wins:
+        if _out_file:
+            _out_file.close()
+        return
+
+    # Higher log_prob (less negative) = more likely bracket
+    wins_sorted = sorted(wins, key=lambda x: x["log_prob"], reverse=True)
+
+    # Summary table: one row per winning bracket
+    col = max(len(w["file"]) for w in wins_sorted)
+    emit(f"  {'File':<{col}}  {'Log₁₀(P)':>10}  {'Upsets':>6}  {'Biggest upset'}")
+    emit(f"  {'-'*col}  {'-'*10}  {'-'*6}  {'-'*38}")
+    for w in wins_sorted:
+        biggest = max(w["upsets"], key=lambda g: g["winner"]["seed"] - g["loser"]["seed"], default=None)
+        upset_str = (
+            f"({biggest['winner']['seed']}) {biggest['winner']['name']} over "
+            f"({biggest['loser']['seed']}) {biggest['loser']['name']}"
+            if biggest else "none"
+        )
+        emit(f"  {w['file']:<{col}}  {w['log_prob']:>10.2f}  {len(w['upsets']):>6}  {upset_str}")
+
+    # Detailed game-by-game breakdown for most and least probable brackets
+    for label, entry in [
+        ("Most likely bracket",  wins_sorted[0]),
+        ("Least likely bracket", wins_sorted[-1] if len(wins) > 1 else None),
+    ]:
+        if entry is None:
+            continue
+        emit(f"\n  {label}: [{entry['file']}]")
+        emit(f"  log₁₀(bracket probability) = {entry['log_prob']:.2f}  "
+             f"({len(entry['upsets'])} upsets)  chaos={entry['chaos']}")
+        emit()
+        emit(f"  {'Winner':<28}  {'Loser':<28}  {'P(result)':>9}")
+        emit(f"  {'-'*28}  {'-'*28}  {'-'*9}")
+        for g in entry["games"]:
+            upset_flag = "  *** UPSET" if g["is_upset"] else ""
+            w_str = f"({g['winner']['seed']}) {g['winner']['name']}"
+            l_str = f"({g['loser']['seed']}) {g['loser']['name']}"
+            emit(f"  {w_str:<28}  {l_str:<28}  {g['prob']:>8.1%}{upset_flag}")
+
+    if _out_file:
+        _out_file.close()
+        print(f"\nEvaluation saved to {output_path}")
+
+
+# ---------------------------------------------------------------------------
 # CLI entrypoint
 # ---------------------------------------------------------------------------
 
@@ -374,12 +542,14 @@ Examples:
   python bracket_buster.py --gender mens --chaos 1.0   # pure chaos
   python bracket_buster.py --gender mens --seed 42     # reproducible picks
   python bracket_buster.py --gender mens --simulations 10  # 10 brackets: README_1.md … README_10.md
+  python bracket_buster.py --evaluate "Duke" --files "README_*.md"
         """,
     )
+
+    # Simulation arguments
     parser.add_argument(
         "--gender",
         choices=["mens", "womens"],
-        required=True,
         help="Tournament to simulate: mens or womens",
     )
     parser.add_argument(
@@ -415,7 +585,35 @@ Examples:
         help="Number of simulations to run; output files are numbered (default: 1)",
     )
 
+    # Evaluation arguments
+    parser.add_argument(
+        "--evaluate",
+        type=str,
+        default=None,
+        metavar="TEAM",
+        help="Evaluate bracket files: find simulations where TEAM won and report path probabilities",
+    )
+    parser.add_argument(
+        "--files",
+        type=str,
+        default=None,
+        metavar="PATTERN",
+        help="Glob pattern for bracket files to evaluate (e.g. 'README_*.md')",
+    )
+
     args = parser.parse_args()
+
+    # --- Evaluate mode ---
+    if args.evaluate is not None:
+        if args.files is None:
+            parser.error("--evaluate requires --files PATTERN")
+        out = args.output if args.output != "README.md" else None
+        evaluate_brackets(args.evaluate, args.files, output_path=out)
+        return
+
+    # --- Simulate mode ---
+    if args.gender is None:
+        parser.error("--gender is required when not using --evaluate")
 
     if not 0.0 <= args.chaos <= 1.0:
         parser.error("--chaos must be between 0.0 and 1.0")
