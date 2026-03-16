@@ -91,26 +91,49 @@ def _round_for_pos(pos: int) -> tuple[int, str]:
     return 0, "Unknown"
 
 
-def fetch_bracket(gender: str) -> BracketResults:
+def _cache_path(gender: str, year: int) -> str:
+    sport = "basketball-men" if gender == "mens" else "basketball-women"
+    return f".cache_{sport}_{year}.json"
+
+
+def fetch_bracket(gender: str, no_cache: bool = False) -> BracketResults:
     """
     Fetch and parse the NCAA tournament bracket from ncaa-api.henrygd.me.
-    Returns a partially-filled BracketResults with teams organized by region.
+    Raw API responses are cached to a local JSON file so repeated runs don't
+    hit the server. Use --no-cache to force a fresh fetch.
     """
     sport = "basketball-men" if gender == "mens" else "basketball-women"
     year = datetime.now().year
     url = NCAA_API.format(sport=sport, year=year)
+    cache_file = _cache_path(gender, year)
 
-    print(f"  Fetching from {url} ...", end=" ", flush=True)
-    try:
-        resp = requests.get(url, headers={"User-Agent": "bracket-buster/1.0"}, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-    except requests.HTTPError as e:
-        print(f"HTTP {e.response.status_code}")
-        sys.exit(1)
-    except requests.RequestException as e:
-        print(f"network error: {e}")
-        sys.exit(1)
+    data = None
+    if not no_cache:
+        try:
+            import json as _json
+            with open(cache_file) as f:
+                data = _json.load(f)
+            print(f"  Loaded from cache ({cache_file})")
+        except FileNotFoundError:
+            pass
+
+    if data is None:
+        print(f"  Fetching from {url} ...", end=" ", flush=True)
+        try:
+            resp = requests.get(url, headers={"User-Agent": "bracket-buster/1.0"}, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+        except requests.HTTPError as e:
+            print(f"HTTP {e.response.status_code}")
+            sys.exit(1)
+        except requests.RequestException as e:
+            print(f"network error: {e}")
+            sys.exit(1)
+
+        import json as _json
+        with open(cache_file, "w") as f:
+            _json.dump(data, f)
+        print(f"OK (cached to {cache_file})")
 
     championships = data.get("championships") or []
     if not championships:
@@ -377,6 +400,11 @@ Examples:
         default="README.md",
         help="Output file path (default: README.md)",
     )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass the local cache and fetch fresh data from the API",
+    )
 
     args = parser.parse_args()
 
@@ -390,7 +418,7 @@ Examples:
     gender_label = "Men's" if args.gender == "mens" else "Women's"
     print(f"\nFetching {datetime.now().year} NCAA {gender_label} Tournament bracket...")
 
-    pos_to_teams, section_to_region, champ_data, year = fetch_bracket(args.gender)
+    pos_to_teams, section_to_region, champ_data, year = fetch_bracket(args.gender, no_cache=args.no_cache)
 
     print(f"Simulating tournament (chaos={args.chaos})...")
     results = simulate_tournament(
