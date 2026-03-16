@@ -11,6 +11,7 @@ Usage:
     python bracket_buster.py --gender mens --chaos 0.0   # pure seed-based (chalk)
     python bracket_buster.py --gender mens --chaos 1.0   # pure random
     python bracket_buster.py --gender mens --seed 42     # reproducible picks
+    python bracket_buster.py --gender mens --simulations 10  # 10 brackets: README_1.md … README_10.md
 """
 
 import argparse
@@ -372,6 +373,7 @@ Examples:
   python bracket_buster.py --gender mens --chaos 0.0   # chalk bracket
   python bracket_buster.py --gender mens --chaos 1.0   # pure chaos
   python bracket_buster.py --gender mens --seed 42     # reproducible picks
+  python bracket_buster.py --gender mens --simulations 10  # 10 brackets: README_1.md … README_10.md
         """,
     )
     parser.add_argument(
@@ -405,11 +407,20 @@ Examples:
         action="store_true",
         help="Bypass the local cache and fetch fresh data from the API",
     )
+    parser.add_argument(
+        "--simulations",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Number of simulations to run; output files are numbered (default: 1)",
+    )
 
     args = parser.parse_args()
 
     if not 0.0 <= args.chaos <= 1.0:
         parser.error("--chaos must be between 0.0 and 1.0")
+    if args.simulations < 1:
+        parser.error("--simulations must be at least 1")
 
     if args.seed is not None:
         random.seed(args.seed)
@@ -420,19 +431,47 @@ Examples:
 
     pos_to_teams, section_to_region, champ_data, year = fetch_bracket(args.gender, no_cache=args.no_cache)
 
-    print(f"Simulating tournament (chaos={args.chaos})...")
-    results = simulate_tournament(
-        pos_to_teams, section_to_region, champ_data, year, args.gender, args.chaos
-    )
+    # Build output path template: insert simulation number before extension
+    import os
+    base, ext = os.path.splitext(args.output)
+    if not ext:
+        ext = ".md"
 
-    if results.champion:
-        print(f"  Champion: {_t(results.champion)}")
+    champion_counts: dict[str, int] = {}
 
-    md = format_bracket_md(results)
+    for i in range(1, args.simulations + 1):
+        if args.simulations > 1:
+            out_path = f"{base}_{i}{ext}"
+            print(f"\nSimulation {i}/{args.simulations} (chaos={args.chaos})...")
+        else:
+            out_path = args.output
+            print(f"Simulating tournament (chaos={args.chaos})...")
 
-    with open(args.output, "w", encoding="utf-8") as f:
-        f.write(md)
-    print(f"\nBracket saved to {args.output}")
+        results = simulate_tournament(
+            pos_to_teams, section_to_region, champ_data, year, args.gender, args.chaos
+        )
+
+        if results.champion:
+            print(f"  Champion: {_t(results.champion)}")
+            key = _t(results.champion)
+            champion_counts[key] = champion_counts.get(key, 0) + 1
+
+        md = format_bracket_md(results)
+
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(md)
+        print(f"  Bracket saved to {out_path}")
+
+    if args.simulations > 1 and champion_counts:
+        print(f"\n{'='*50}")
+        print(f"SIMULATION SUMMARY — {args.simulations} runs, chaos={args.chaos}")
+        print(f"{'='*50}")
+        sorted_champs = sorted(champion_counts.items(), key=lambda x: x[1], reverse=True)
+        for team, count in sorted_champs:
+            pct = count / args.simulations * 100
+            bar = "█" * int(pct / 2)
+            print(f"  {team:<30} {count:>4}x  {pct:5.1f}%  {bar}")
+        print(f"{'='*50}")
 
 
 if __name__ == "__main__":
